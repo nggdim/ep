@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useId, useState, type FormEvent, type ReactNode, type SyntheticEvent } from "react";
+import { useEffect, useId, useState, type FormEvent, type SyntheticEvent } from "react";
 import { AdminTokenGenerator } from "./admin-token-generator";
 import { ModelChat } from "./model-chat";
 import { TabList, TabPanel } from "./tabs";
@@ -8,6 +8,9 @@ import { ModelRequestBuilder } from "./model-request-builder";
 import { ProviderCompatibility } from "./provider-compatibility";
 import { RawRequestConsole } from "./raw-request-console";
 import { DatabaseInitializer } from "./database-initializer";
+import { DeploymentCheck } from "./deployment-check";
+import { DremioSettingsForm } from "./dremio-settings";
+import { buttonClass, Feedback, Field, inputClass, settingsRequest, type Notice } from "./settings-form";
 import { sendModelChat } from "@/lib/model-chat-stream";
 import {
   DEFAULT_CONNECTIONS, isVercelAiGateway, type ApiSettings, type DatabaseSettings,
@@ -29,8 +32,6 @@ const MODEL_TABS: readonly { id: ModelTab; label: string }[] = [
 ];
 // Tabs that edit the model settings form; the others are tools that use the current values.
 const SETTINGS_TABS: readonly ModelTab[] = ["endpoint", "model", "compatibility"];
-type Notice = { error: string } | { saved: true } | ConnectionTestResult;
-const inputClass = "mt-2 w-full border border-slate-700 bg-slate-950 px-3 py-2.5 text-sm text-white placeholder:text-slate-500";
 const OUTPUT_TOKEN_LABELS: Record<OutputTokenStep, { label: string; hint: string }> = {
   planning: { label: "Planning", hint: "Writes the research plan and SQL." },
   chart: { label: "Chart choice", hint: "Decides whether SQL results get a chart, after the answer." },
@@ -42,55 +43,6 @@ function apiFromPublic(api: PublicConnections["api"]): ApiSettings {
   void hasApiKey; void environmentApiKeyAvailable;
   return { ...settings, ...(headerNames?.length ? { requestHeaders: Object.fromEntries(headerNames.map((name) => [name, null])) } : {}) };
 }
-const buttonClass = "min-h-10 border border-slate-600 px-4 text-sm text-slate-200 transition hover:border-sky-400 hover:text-white disabled:cursor-wait disabled:opacity-50";
-
-function Field({ label, hint, children }: { label: string; hint?: string; children: ReactNode }) {
-  return (
-    <label className="block min-w-0 text-sm text-slate-300">
-      {label}
-      {children}
-      {hint && <span className="mt-1.5 block text-xs leading-relaxed text-slate-500">{hint}</span>}
-    </label>
-  );
-}
-
-function Feedback({ notice }: { notice?: Notice }) {
-  return (
-    <div aria-live="polite" aria-atomic="true">
-      {notice && (
-        <div className={`mt-5 border-l-2 p-3 text-sm ${"error" in notice ? "border-rose-600 bg-rose-600/5 text-rose-300" : "border-emerald-600 bg-emerald-600/5 text-emerald-300"}`}>
-          {"error" in notice ? notice.error : "saved" in notice ? "Settings saved on the server. Saving does not verify connectivity." : (
-            <>
-              <div className="flex flex-wrap justify-between gap-2">
-                <span>{notice.message}</span>
-                <span className="font-mono text-xs">{notice.durationMs} ms</span>
-              </div>
-              <pre className="mt-2 whitespace-pre-wrap break-words font-mono text-xs leading-relaxed">{notice.feedback}</pre>
-              <p className="mt-2 text-xs">Tested the current form values. Save separately to persist them.</p>
-            </>
-          )}
-        </div>
-      )}
-    </div>
-  );
-}
-
-async function request<T>(token: string, url: string, method: string, body?: unknown, signal?: AbortSignal, timeoutMs = 40000): Promise<T> {
-  const response = await fetch(url, {
-    method,
-    headers: { Authorization: `Bearer ${token}`, ...(body ? { "Content-Type": "application/json" } : {}) },
-    ...(body ? { body: JSON.stringify(body) } : {}),
-    cache: "no-store",
-    signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs),
-  });
-  let result;
-  try { result = await response.json(); } catch {
-    throw new Error(`Server returned HTTP ${response.status} without a JSON response.`);
-  }
-  if (!response.ok) throw new Error(typeof result.error === "string" ? result.error : `Request failed (HTTP ${response.status}).`);
-  return result as T;
-}
-
 export function ConnectionSettings() {
   const modelListId = useId();
   const [token, setToken] = useState("");
@@ -131,6 +83,9 @@ export function ConnectionSettings() {
     host: DEFAULT_CONNECTIONS.database.host, port: DEFAULT_CONNECTIONS.database.port, database: DEFAULT_CONNECTIONS.database.database,
   });
   const [databaseRevision, setDatabaseRevision] = useState(0);
+  // Set when saved model settings could not be read; saving the defaults shown instead would overwrite them.
+  const [loadError, setLoadError] = useState("");
+  const [dremio, setDremio] = useState<Pick<PublicConnections, "dremio" | "dremioError">>({});
 
   useEffect(() => {
     if (!unlocked || manual) return;
@@ -139,7 +94,7 @@ export function ConnectionSettings() {
       setModelsLoading(true);
       setModelError("");
       try {
-        const result = await request<ModelCatalog>(token, "/api/config/models", "POST", {
+        const result = await settingsRequest<ModelCatalog>(token, "/api/config/models", "POST", {
           settings: { baseUrl: api.baseUrl, apiKey: api.apiKey, verifySsl: api.verifySsl, caCertificate: api.caCertificate, trustEnv: api.trustEnv, requestHeaders: api.requestHeaders },
         }, controller.signal);
         if (!controller.signal.aborted) {
@@ -178,12 +133,12 @@ export function ConnectionSettings() {
     setDirty((current) => ({ ...current, database: true }));
   }
 
-  async function unlock(event: FormEvent) {
-    event.preventDefault();
+  async function unlock(event?: FormEvent) {
+    event?.preventDefault();
     setBusy("unlock");
     setUnlockError("");
     try {
-      const saved = await request<PublicConnections>(token, "/api/config", "GET");
+      const saved = await settingsRequest<PublicConnections>(token, "/api/config", "GET");
       const { hasApiKey, environmentApiKeyAvailable } = saved.api;
       setApi(apiFromPublic(saved.api));
       setCompatibilityError("");
@@ -192,6 +147,8 @@ export function ConnectionSettings() {
       const { hasPassword: storedPassword, ...db } = saved.database;
       setDatabase({ ...db, password: undefined });
       setSavedDatabase({ host: db.host, port: db.port, database: db.database });
+      setLoadError(saved.loadError ?? "");
+      setDremio({ dremio: saved.dremio, dremioError: saved.dremioError });
       setHasKey(hasApiKey);
       setEnvironmentKeyAvailable(environmentApiKeyAvailable ?? false);
       setHasPassword(storedPassword);
@@ -199,7 +156,9 @@ export function ConnectionSettings() {
       setNotices({});
       setUnlocked(true);
     } catch (error) {
-      setUnlockError(error instanceof Error ? error.message : "Could not load settings.");
+      const message = error instanceof Error ? error.message : "Could not load settings.";
+      if (unlocked) setLoadError(message);
+      else setUnlockError(message);
     } finally { setBusy(null); }
   }
 
@@ -209,10 +168,10 @@ export function ConnectionSettings() {
     try {
       const body = { kind, settings: kind === "api" ? api : database };
       if (test) {
-        const result = await request<ConnectionTestResult>(token, "/api/config/test", "POST", body);
+        const result = await settingsRequest<ConnectionTestResult>(token, "/api/config/test", "POST", body);
         setNotices((current) => ({ ...current, [kind]: result }));
       } else {
-        const result = await request<PublicConnections>(token, "/api/config", "PUT", body);
+        const result = await settingsRequest<PublicConnections>(token, "/api/config", "PUT", body);
         if (kind === "api") {
           const { hasApiKey, environmentApiKeyAvailable } = result.api;
           setHasKey(hasApiKey);
@@ -231,6 +190,13 @@ export function ConnectionSettings() {
         }
         setDirty((current) => ({ ...current, [kind]: false }));
         setNotices((current) => ({ ...current, [kind]: { saved: true } }));
+        if (kind === "database" && loadError) {
+          setApi(apiFromPublic(result.api));
+          setHasKey(result.api.hasApiKey);
+          setCompatibilityRevision((current) => current + 1);
+          setSavedApi({ baseUrl: result.api.baseUrl, model: result.api.model });
+          setLoadError("");
+        }
       }
     } catch (error) {
       setNotices((current) => ({ ...current, [kind]: { error: error instanceof Error ? error.message : "Connection operation failed." } }));
@@ -253,7 +219,7 @@ export function ConnectionSettings() {
   async function initializeDatabase() {
     setBusy("database-initialize");
     try {
-      return await request<DatabaseInitializationResult>(token, "/api/config/database/initialize", "POST", { confirm: true }, undefined, 150000);
+      return await settingsRequest<DatabaseInitializationResult>(token, "/api/config/database/initialize", "POST", { confirm: true }, undefined, 150000);
     } catch (error) {
       if (error instanceof Error && ["TimeoutError", "AbortError"].includes(error.name)) {
         throw new Error("Initialization response timed out. Check the database state before retrying; the transaction outcome could not be confirmed.");
@@ -287,7 +253,7 @@ export function ConnectionSettings() {
         <button type="button" className={buttonClass} disabled={kind === "api" && !!compatibilityError} onClick={() => action(kind, true)}>
           {busy === `${kind}-test` ? "Waiting for feedback..." : "Test connection"}
         </button>
-        <button type="submit" className={`${buttonClass} border-sky-500 text-sky-300`} disabled={kind === "api" && !!compatibilityError}>
+        <button type="submit" className={`${buttonClass} border-sky-500 text-sky-300`} disabled={kind === "api" && (!!compatibilityError || !!loadError)}>
           {busy === `${kind}-save` ? "Saving..." : "Save settings"}
         </button>
         <span className="meta text-slate-500">{dirty[kind] ? "Unsaved changes" : "Current values"}</span>
@@ -307,6 +273,16 @@ export function ConnectionSettings() {
         </p>
         <button type="button" className="meta shrink-0 text-slate-400 hover:text-white disabled:opacity-50" onClick={lock} disabled={!!busy}>Lock settings</button>
       </div>
+
+      {loadError && (
+        <div role="alert" className="border-l-2 border-rose-600 bg-rose-600/5 p-4 text-sm text-rose-300">
+          <p className="font-semibold">Saved model settings could not be loaded</p>
+          <p className="mt-1 [overflow-wrap:anywhere]">{loadError}</p>
+          <p className="mt-2 text-slate-300">The model fields below show defaults, not your saved values, so saving them is turned off. Fix the database connection or deployment variables first.</p>
+          <button type="button" className={`${buttonClass} mt-3`} disabled={!!busy} onClick={() => void unlock()}>{busy === "unlock" ? "Trying again..." : "Try again"}</button>
+        </div>
+      )}
+      <DeploymentCheck token={token} />
 
       <section aria-labelledby="model-config-title" className="space-y-4">
         <div>
@@ -515,6 +491,7 @@ export function ConnectionSettings() {
         disabled={!!busy}
         onInitialize={initializeDatabase}
       />
+      <DremioSettingsForm token={token} saved={dremio.dremio} loadError={dremio.dremioError} />
       <p className="text-xs leading-relaxed text-slate-500">
         Connections originate from the Next.js server, not your browser. Private IPs must be reachable from that server.
         Settings are shared by this deployment; they are not per-browser preferences.

@@ -51,7 +51,7 @@ Token limits (`src/lib/connections.ts`): `OUTPUT_TOKEN_STEPS = ["planning", "cha
 
 ## 5. Planning
 
-`src/lib/server/hkex-agent.ts` `createHkexRunner`:
+`src/lib/server/hkex-agent.ts` `createHkexRunner` (HKEX) and `createSqlResearchRunner` (Dremio) both build `createResearchRunner`. For HKEX:
 - Emits `loadResearchSkill` and `inspectDatabase` activities, then `planResearch` (running).
 - Instructions: `HKEX_AGENT_INSTRUCTIONS` + `PRELOADED_CATALOG_INSTRUCTIONS` (or `NO_CATALOG_INSTRUCTIONS`) + the workspace line (`useCase.name`, `persona`, `scenario`) + `HKEX_RESEARCH_SKILL` + metadata + workspace tables + `HKEX_CHART_OPTIONS`, all from `hkex-skills.ts`.
 - `streamText` with `Output.object({ schema: hkexPlanOutputSchema, name: "hkexResearchPlan", description: ... })`, `maxOutputTokens: outputTokenLimit(settings, "planning")` and `maxRetries: 0`. With a catalog: tools `{ runSql }`, `stopWhen: isStepCount(MAX_AGENT_STEPS)`, and `prepareStep` withdraws tools on the final step. `MAX_AGENT_TOOL_CALLS = 1`.

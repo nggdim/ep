@@ -7,7 +7,7 @@ export const AGENT_SQL_MAX_CHARS = 4000;
 /** Relations the agent may read. The configuration table (API keys) and system catalogs are never allowed. */
 export const AGENT_SQL_RELATIONS = new Set([HKEX_RELATION, DATASET_ROWS_RELATION, DATASETS_RELATION].map((name) => name.replace(/^public\./, "")));
 
-const NODE_TYPES = new Set([
+export const NODE_TYPES: ReadonlySet<string> = new Set([
   "SelectStmt", "ResTarget", "ColumnRef", "String", "A_Star", "A_Const", "Integer", "Float", "Boolean",
   "TypeCast", "TypeName", "FuncCall", "A_Expr", "BoolExpr", "NullTest", "BooleanTest", "CaseExpr", "CaseWhen",
   "CoalesceExpr", "MinMaxExpr", "SubLink", "RangeVar", "RangeSubselect", "RangeFunction", "JoinExpr", "Alias",
@@ -43,13 +43,26 @@ const TYPES = new Set([
 /** Limits sample-data reads to a use case's datasets; null allows every catalogued dataset. */
 export type AgentDataScope = { datasetIds: string[] | null };
 export type ValidatedAgentSql = { sql: string; relations: string[]; executable: string };
-type RelationUse = { name: string; location: number; aliased: boolean; inherit: boolean };
+export type RelationUse = { name: string; location: number; aliased: boolean; inherit: boolean };
+/** What a dialect allows; the traversal and CTE scoping rules are shared. */
+export type AgentSqlPolicy = {
+  relations: ReadonlySet<string>;
+  /** Schema that may qualify a relation; without one, only bare names are accepted. */
+  schema?: string;
+  nodeTypes: ReadonlySet<string>;
+  functions: ReadonlySet<string>;
+  types: ReadonlySet<string>;
+  /** Permitted operators; omitted when the dialect accepts every PostgreSQL operator. */
+  operators?: ReadonlySet<string>;
+};
+export type AgentSelect = { sql: string; statement: Record<string, unknown>; relations: RelationUse[] };
+const POSTGRES_POLICY: AgentSqlPolicy = { relations: AGENT_SQL_RELATIONS, schema: "public", nodeTypes: NODE_TYPES, functions: FUNCTIONS, types: TYPES };
 const SCOPED_RELATIONS: Record<string, string> = {
   insightful_dataset_rows: "dataset_id",
   insightful_datasets: "id",
 };
 
-function reject(message: string): never {
+export function reject(message: string): never {
   throw new ConnectionError(`SQL rejected: ${message}`, 400);
 }
 
@@ -57,32 +70,38 @@ function names(list: unknown): string[] {
   return Array.isArray(list) ? list.map((item) => (item as { String?: { sval?: string } })?.String?.sval ?? "") : [];
 }
 
-function walk(node: unknown, scope: Set<string>, relations: RelationUse[]) {
-  if (Array.isArray(node)) { for (const item of node) walk(item, scope, relations); return; }
+/** UNION branches (larg and rarg) arrive as bare SELECT bodies without a SelectStmt label, so they recurse here directly. */
+function walkSelect(body: Record<string, unknown>, scope: Set<string>, relations: RelationUse[], policy: AgentSqlPolicy) {
+  if (body.intoClause) reject("SELECT INTO is not allowed.");
+  if (body.lockingClause) reject("row locking is not allowed.");
+  const { withClause, larg, rarg, ...rest } = body as { withClause?: { recursive?: boolean; ctes?: unknown[] }; larg?: Record<string, unknown>; rarg?: Record<string, unknown> };
+  const inner = new Set(scope);
+  if (withClause) {
+    const ctes = (withClause.ctes ?? []).map((item) => {
+      const cte = (item as { CommonTableExpr?: { ctename?: string; ctequery?: unknown } }).CommonTableExpr;
+      if (!cte?.ctename) reject("invalid WITH clause.");
+      return cte as { ctename: string; ctequery?: unknown };
+    });
+    // A non-recursive CTE sees only earlier siblings, so its own name still resolves to a real table inside its body.
+    if (withClause.recursive) for (const cte of ctes) inner.add(cte.ctename);
+    for (const cte of ctes) {
+      walk(cte.ctequery, new Set(inner), relations, policy);
+      inner.add(cte.ctename);
+    }
+  }
+  for (const branch of [larg, rarg]) if (branch) walkSelect(branch, inner, relations, policy);
+  walk(rest, inner, relations, policy);
+}
+
+function walk(node: unknown, scope: Set<string>, relations: RelationUse[], policy: AgentSqlPolicy) {
+  if (Array.isArray(node)) { for (const item of node) walk(item, scope, relations, policy); return; }
   if (!node || typeof node !== "object") return;
   for (const [key, value] of Object.entries(node)) {
     if (/^[A-Z]/.test(key)) {
-      if (!NODE_TYPES.has(key)) reject(`${key} is not allowed. Use a single read-only SELECT.`);
+      if (!policy.nodeTypes.has(key)) reject(`${key} is not allowed. Use a single read-only SELECT.`);
       const body = value as Record<string, unknown>;
       if (key === "SelectStmt") {
-        if (body.intoClause) reject("SELECT INTO is not allowed.");
-        if (body.lockingClause) reject("row locking is not allowed.");
-        const { withClause, ...rest } = body as { withClause?: { recursive?: boolean; ctes?: unknown[] } };
-        const inner = new Set(scope);
-        if (withClause) {
-          const ctes = (withClause.ctes ?? []).map((item) => {
-            const cte = (item as { CommonTableExpr?: { ctename?: string; ctequery?: unknown } }).CommonTableExpr;
-            if (!cte?.ctename) reject("invalid WITH clause.");
-            return cte as { ctename: string; ctequery?: unknown };
-          });
-          // A non-recursive CTE sees only earlier siblings, so its own name still resolves to a real table inside its body.
-          if (withClause.recursive) for (const cte of ctes) inner.add(cte.ctename);
-          for (const cte of ctes) {
-            walk(cte.ctequery, new Set(inner), relations);
-            inner.add(cte.ctename);
-          }
-        }
-        walk(rest, inner, relations);
+        walkSelect(body, scope, relations, policy);
         continue;
       }
       if (key === "RangeVar") {
@@ -90,8 +109,8 @@ function walk(node: unknown, scope: Set<string>, relations: RelationUse[]) {
         if (relation.catalogname) reject("cross-database references are not allowed.");
         const name = relation.relname ?? "";
         if (!relation.schemaname && scope.has(name)) continue;
-        if ((relation.schemaname && relation.schemaname !== "public") || !AGENT_SQL_RELATIONS.has(name)) {
-          reject(`table ${relation.schemaname ? `${relation.schemaname}.` : ""}${name} is not in the catalog. Allowed: ${[...AGENT_SQL_RELATIONS].map((item) => `public.${item}`).join(", ")}.`);
+        if ((relation.schemaname && relation.schemaname !== policy.schema) || !policy.relations.has(name)) {
+          reject(`table ${relation.schemaname ? `${relation.schemaname}.` : ""}${name} is not in the catalog. Allowed: ${[...policy.relations].map((item) => policy.schema ? `${policy.schema}.${item}` : item).join(", ")}.`);
         }
         relations.push({ name, location: relation.location ?? -1, aliased: Boolean(relation.alias), inherit: relation.inh === true });
         continue;
@@ -99,17 +118,21 @@ function walk(node: unknown, scope: Set<string>, relations: RelationUse[]) {
       if (key === "FuncCall") {
         const parts = names(body.funcname);
         const name = parts.at(-1) ?? "";
-        if ((parts.length > 1 && parts[0] !== "pg_catalog") || parts.length > 2 || !FUNCTIONS.has(name)) reject(`function ${parts.join(".")} is not allowed.`);
+        if ((parts.length > 1 && parts[0] !== "pg_catalog") || parts.length > 2 || !policy.functions.has(name)) reject(`function ${parts.join(".")} is not allowed.`);
+      }
+      if (key === "A_Expr" && policy.operators) {
+        const operator = names(body.name).join(".");
+        if (!policy.operators.has(operator)) reject(`operator ${operator} is not allowed.`);
       }
       if (key === "TypeCast") {
         const parts = names((body.typeName as { names?: unknown } | undefined)?.names);
-        if (parts.length > 2 || (parts.length > 1 && parts[0] !== "pg_catalog") || !TYPES.has(parts.at(-1) ?? "")) {
+        if (parts.length > 2 || (parts.length > 1 && parts[0] !== "pg_catalog") || !policy.types.has(parts.at(-1) ?? "")) {
           reject(`cast to ${parts.join(".")} is not allowed.`);
         }
       }
       if (key === "A_Const" || key === "String") continue;
     }
-    walk(value, scope, relations);
+    walk(value, scope, relations, policy);
   }
 }
 
@@ -137,7 +160,8 @@ function applyScope(sql: string, relations: RelationUse[], scope: AgentDataScope
   return output.toString("utf8");
 }
 
-export async function validateAgentSql(input: unknown, scope: AgentDataScope = { datasetIds: null }): Promise<ValidatedAgentSql> {
+/** Parses exactly one read-only SELECT and checks every node, relation, function and cast against the policy. */
+export async function parseAgentSelect(input: unknown, policy: AgentSqlPolicy): Promise<AgentSelect> {
   if (typeof input !== "string") reject("provide SQL text.");
   const sql = input.trim().replace(/;\s*$/, "").trim();
   if (!sql || sql.length > AGENT_SQL_MAX_CHARS) reject(`SQL must be 1 to ${AGENT_SQL_MAX_CHARS} characters.`);
@@ -148,7 +172,12 @@ export async function validateAgentSql(input: unknown, scope: AgentDataScope = {
   }
   if (tree.stmts?.length !== 1 || !tree.stmts[0].stmt || Object.keys(tree.stmts[0].stmt)[0] !== "SelectStmt") reject("use exactly one SELECT statement.");
   const relations: RelationUse[] = [];
-  walk(tree.stmts[0].stmt, new Set(), relations);
+  walk(tree.stmts[0].stmt, new Set(), relations, policy);
   if (!relations.length) reject("query at least one catalogued table.");
+  return { sql, statement: tree.stmts[0].stmt.SelectStmt as Record<string, unknown>, relations };
+}
+
+export async function validateAgentSql(input: unknown, scope: AgentDataScope = { datasetIds: null }): Promise<ValidatedAgentSql> {
+  const { sql, relations } = await parseAgentSelect(input, POSTGRES_POLICY);
   return { sql, relations: [...new Set(relations.map((item) => `public.${item.name}`))].sort(), executable: applyScope(sql, relations, scope) };
 }

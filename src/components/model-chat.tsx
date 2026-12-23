@@ -27,6 +27,15 @@ type Props = {
   emptyPrompt?: string;
   /** Agent-mode welcome content shown above the suggestions until the first question. */
   intro?: ReactNode;
+  /** Agent-mode content fixed above the question box, such as the data the next question will use. */
+  composerHeader?: ReactNode;
+  /** Blocks new questions, but not reading or explaining earlier answers; `placeholder` should say why. */
+  sendDisabled?: boolean;
+  placeholder?: string;
+  /** Shows suggestions as a compact row beside the question box instead of below the welcome content. */
+  suggestionsNearInput?: boolean;
+  /** Reports when the welcome content is replaced by a conversation, and when New chat brings it back. */
+  onStartedChange?: (started: boolean) => void;
   initialDraft?: string;
   suggestions?: string[];
   onExplain?: (id: string, signal: AbortSignal, onText: (text: string) => void, onReasoning: (text: string) => void) => Promise<ModelChatResult>;
@@ -244,6 +253,7 @@ export function ModelChat({
   model, baseUrl, unsavedChanges, disabled, onSend, onExplain, agentMode = false, initialDraft = "", suggestions = [],
   agentLabel = "HKEX short selling", exportTitle = "HKEX Short-Selling Research",
   emptyPrompt = "Compare stocks, explore short-selling trends or start with a question below.", intro,
+  composerHeader, sendDisabled = false, placeholder = "Ask a question about the data...", suggestionsNearInput = false, onStartedChange,
 }: Props) {
   const inputId = useId();
   const [messages, setMessages] = useState<ConversationMessage[]>([]);
@@ -255,6 +265,12 @@ export function ModelChat({
   const [error, setError] = useState<ChatFailure | null>(null);
   const [incomplete, setIncomplete] = useState<{ prompt: string; text: string; reasoning: string; tools: ModelChatToolActivity[] } | null>(null);
   const [lastResult, setLastResult] = useState<ModelChatResult | null>(null);
+  // An error that explained why sending was blocked is out of date once sending is possible again.
+  const [wasBlocked, setWasBlocked] = useState(sendDisabled);
+  if (wasBlocked !== sendDisabled) {
+    setWasBlocked(sendDisabled);
+    if (!sendDisabled) setError(null);
+  }
   const activeRequest = useRef<AbortController | null>(null);
   const log = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLTextAreaElement>(null);
@@ -262,6 +278,8 @@ export function ModelChat({
     messages.reduce((total, message) => total + historyContent(message, agentMode).length, 0) + draft.trim().length > MAX_CHAT_TOTAL_CHARS;
   const buttonClass = "min-h-10 border border-slate-600 px-4 text-sm text-slate-200 transition hover:border-sky-400 hover:text-white disabled:cursor-not-allowed disabled:opacity-50";
 
+  const started = messages.length > 0 || Boolean(pending) || incomplete !== null;
+  useEffect(() => { onStartedChange?.(started); }, [started, onStartedChange]);
   useEffect(() => () => { activeRequest.current?.abort(); }, []);
   useEffect(() => {
     if (log.current && (messages.length || pending || incomplete)) log.current.scrollTop = log.current.scrollHeight;
@@ -294,7 +312,7 @@ export function ModelChat({
 
   async function send(event: FormEvent) {
     event.preventDefault();
-    if (!draft.trim() || activeRequest.current || disabled || full) return;
+    if (!draft.trim() || activeRequest.current || disabled || sendDisabled || full) return;
     const user: ModelChatMessage = { role: "user", content: draft.trim() };
     const controller = new AbortController();
     activeRequest.current = controller;
@@ -344,7 +362,7 @@ export function ModelChat({
   }
 
   if (agentMode) {
-    const empty = !messages.length && !pending && !incomplete;
+    const empty = !started;
     const column = "mx-auto w-full max-w-3xl px-4 md:px-6";
     return (
       <section aria-label={agentLabel} className="flex min-h-0 flex-1 flex-col overflow-hidden bg-slate-950">
@@ -358,12 +376,12 @@ export function ModelChat({
           {empty ? (
             <div className={`${column} flex min-h-full flex-col justify-center gap-8 py-10`}>
               {intro}
-              <div>
+              {!suggestionsNearInput && <div>
                 <p className="text-sm text-slate-400">{emptyPrompt}</p>
                 {suggestions.length > 0 && <div className="mt-4 grid gap-2 sm:grid-cols-2">
-                  {suggestions.map((question) => <button key={question} type="button" className="border border-slate-700 px-3 py-2.5 text-left text-sm text-slate-300 transition hover:border-sky-400 hover:text-white" disabled={disabled} onClick={() => { setDraft(question); input.current?.focus(); }}>{question}</button>)}
+                  {suggestions.map((question) => <button key={question} type="button" className="border border-slate-700 px-3 py-2.5 text-left text-sm text-slate-300 transition hover:border-sky-400 hover:text-white" disabled={disabled || sendDisabled} onClick={() => { setDraft(question); input.current?.focus(); }}>{question}</button>)}
                 </div>}
-              </div>
+              </div>}
             </div>
           ) : (
             <div className={`${column} py-6`}>
@@ -408,10 +426,16 @@ export function ModelChat({
             </div>
           )}
         </div>
+        {composerHeader && <div className="max-h-[45dvh] shrink-0 overflow-y-auto border-t border-slate-700 px-4 pt-3 md:px-6"><div className="mx-auto w-full max-w-3xl">{composerHeader}</div></div>}
         <form onSubmit={send} className="shrink-0 px-4 pb-4 pt-2 md:px-6">
           <div className="mx-auto w-full max-w-3xl">
             {error && <ChatError error={error} />}
             {full && <p role="status" className="mt-3 text-xs text-amber-400">Start a new chat to keep exploring.</p>}
+            {suggestionsNearInput && empty && !draft && suggestions.length > 0 && (
+              <div aria-label="Example questions" role="group" className="mb-1 flex gap-2 overflow-x-auto pb-1 sm:flex-wrap sm:overflow-visible">
+                {suggestions.map((question) => <button key={question} type="button" className="shrink-0 border border-slate-700 px-2.5 py-1.5 text-left text-xs text-slate-300 transition hover:border-sky-400 hover:text-white" disabled={disabled || sendDisabled} onClick={() => { setDraft(question); input.current?.focus(); }}>{question}</button>)}
+              </div>
+            )}
             <label htmlFor={inputId} className="sr-only">Your question</label>
             <div className="mt-2 flex items-end gap-2 border border-slate-600 bg-slate-900 p-2 transition focus-within:border-sky-500">
               <textarea
@@ -422,7 +446,7 @@ export function ModelChat({
                 maxLength={MAX_CHAT_MESSAGE_CHARS}
                 required
                 value={draft}
-                disabled={!!pending || disabled}
+                disabled={!!pending || disabled || sendDisabled}
                 onChange={(event) => setDraft(event.target.value)}
                 onKeyDown={(event) => {
                   if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
@@ -430,14 +454,14 @@ export function ModelChat({
                     event.currentTarget.form?.requestSubmit();
                   }
                 }}
-                placeholder="Ask a question about the data..."
+                placeholder={placeholder}
               />
               {pending ? (
                 <button type="button" aria-label="Cancel request" title="Cancel request" className="flex size-10 shrink-0 items-center justify-center border border-slate-600 text-slate-200 transition hover:border-sky-400 hover:text-white" onClick={cancel}>
                   <Square aria-hidden="true" className="size-3.5 fill-current" />
                 </button>
               ) : (
-                <button type="submit" aria-label="Send message" title="Send message" className="flex size-10 shrink-0 items-center justify-center border border-sky-500 bg-sky-500/10 text-sky-300 transition hover:bg-sky-500/20 hover:text-white disabled:cursor-not-allowed disabled:opacity-40" disabled={!draft.trim() || disabled || full}>
+                <button type="submit" aria-label="Send message" title="Send message" className="flex size-10 shrink-0 items-center justify-center border border-sky-500 bg-sky-500/10 text-sky-300 transition hover:bg-sky-500/20 hover:text-white disabled:cursor-not-allowed disabled:opacity-40" disabled={!draft.trim() || disabled || sendDisabled || full}>
                   <ArrowUp aria-hidden="true" className="size-4" />
                 </button>
               )}

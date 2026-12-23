@@ -3,11 +3,18 @@ import type { ModelChatMessage, ModelChatMetadata, ModelChatResult, ModelChatToo
 import { HKEX_CLIENT_TIMEOUT_MS } from "./connections";
 import type { ApiSettings } from "./connections";
 import type { ModelTestRequest } from "./model-tester";
+import type { DremioSelection } from "./dremio";
 
 type ChatUIMessage = UIMessage<ModelChatMetadata, { tool: ModelChatToolActivity }>;
 
+/** The server starts every missing, expired or rejected Dremio session message this way. */
+export function needsDremioConnection(error: unknown): boolean {
+  return error instanceof Error && /^Connect to Dremio /.test(error.message);
+}
+
 export function researchErrorMessage(error: unknown): string {
   const message = error instanceof Error ? error.message : "";
+  if (needsDremioConnection(error)) return "Your Dremio connection has ended. Connect again to continue.";
   if (/expired|unavailable on this server/i.test(message)) return "These results are no longer available. Ask your question again to get a new explanation.";
   if (/timed out|timeout/i.test(message) || (error instanceof Error && error.name === "TimeoutError")) return "This is taking longer than expected. Try again or ask a more focused question.";
   if (/cancel|abort/i.test(message)) return "Research was cancelled. You can send your question again.";
@@ -19,7 +26,7 @@ export function researchErrorMessage(error: unknown): string {
 export async function sendModelChat(
   token: string | undefined, messages: ModelChatMessage[], signal: AbortSignal, onText: (text: string) => void,
   onReasoning?: (reasoning: string) => void,
-  options?: { api: "/api/hkex/chat"; onTools?: (tools: ModelChatToolActivity[]) => void; explanationId?: string; useCaseId?: string } |
+  options?: { api: "/api/hkex/chat"; onTools?: (tools: ModelChatToolActivity[]) => void; explanationId?: string; useCaseId?: string; dremio?: DremioSelection } |
     { api: "/api/config/request"; settings: ApiSettings; request: ModelTestRequest },
 ): Promise<ModelChatResult> {
   const transport = new DefaultChatTransport<ChatUIMessage>({
@@ -27,7 +34,7 @@ export async function sendModelChat(
     headers: options?.api !== "/api/hkex/chat" && token ? { Authorization: `Bearer ${token}` } : {},
     prepareSendMessagesRequest: () => ({
       body: options?.api === "/api/config/request" ? { settings: options.settings, request: options.request } :
-        options?.explanationId ? { explanationId: options.explanationId } : { messages, ...(options?.useCaseId ? { useCaseId: options.useCaseId } : {}) },
+        options?.explanationId ? { explanationId: options.explanationId } : { messages, ...(options?.useCaseId ? { useCaseId: options.useCaseId } : {}), ...(options?.dremio ? { dremio: options.dremio } : {}) },
     }),
     fetch: async (url, init) => {
       const response = await fetch(url, { ...init, cache: "no-store" });

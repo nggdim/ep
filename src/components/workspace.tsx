@@ -6,6 +6,7 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import type { UseCase } from "@/lib/types";
 import { resolveUseCase } from "@/lib/usecases";
 import { AskBar } from "./ask-bar";
+import { DremioWorkspace } from "./dremio-workspace";
 import { ChatTurn } from "./insight-card";
 import { useInsights } from "./insight-store";
 import { HkexAgentWorkspace } from "./hkex-agent-workspace";
@@ -14,6 +15,7 @@ import { PdfExportButton } from "./pdf-export-button";
 export function Workspace({ marketStrip }: { marketStrip?: ReactNode }) {
   const params = useSearchParams();
   const uc = resolveUseCase(params.get("uc"));
+  if (uc.dataSource === "dremio") return <DremioWorkspace key={uc.id} uc={uc} initialDraft={params.get("q") ?? ""} />;
   if (uc.execution === "database-agent") {
     return (
       <HkexAgentWorkspace key={uc.id} uc={uc} initialDraft={params.get("q") ?? ""}>

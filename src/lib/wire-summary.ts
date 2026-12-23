@@ -22,7 +22,7 @@ const OTHER_REASONING_FIELDS = ["reasoning_details", "thinking", "thought", "tho
 const NETWORK_HINTS: Record<string, string> = {
   ENOTFOUND: "The hostname could not be resolved. Check the base URL, DNS, or whether a proxy is needed (enable server proxy environment variables).",
   EAI_AGAIN: "DNS lookup failed temporarily. Check DNS and network access from the server.",
-  ECONNREFUSED: "Connection refused. Check the host, port and that the model service is listening and reachable from the server.",
+  ECONNREFUSED: "Connection refused. Check the host, port and that the service is listening and reachable from the server.",
   ECONNRESET: "The connection was reset. A firewall, proxy or load balancer may be closing it, or TLS/plain HTTP may be mismatched.",
   ETIMEDOUT: "The connection timed out. Check firewalls, routing, or whether a proxy is required.",
   UND_ERR_CONNECT_TIMEOUT: "The connection timed out. Check firewalls, routing, or whether a proxy is required.",
@@ -38,7 +38,7 @@ const NETWORK_HINTS: Record<string, string> = {
 
 export function networkErrorHint(code: string | undefined, name?: string): string | undefined {
   if (code && NETWORK_HINTS[code]) return NETWORK_HINTS[code];
-  if (name === "TimeoutError" || name === "AbortError") return "The request did not finish in time. The provider may be slow, or the response may be stalled by a proxy.";
+  if (name === "TimeoutError" || name === "AbortError") return "The request did not finish in time. The service may be slow or unreachable, or a firewall or proxy may be stalling the connection.";
   return undefined;
 }
 

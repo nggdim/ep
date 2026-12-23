@@ -14,15 +14,16 @@ type Evidence = {
   sqlResults?: SqlExplanationResult[];
   tables?: ExplanationTableDoc[];
 };
-const entries = new Map<string, { expires: number; evidence: Evidence }>();
+const entries = new Map<string, { expires: number; owner?: string; evidence: Evidence }>();
 const TTL = 15 * 60 * 1000;
 
-export function storeHkexExplanation(question: string, results: Evidence["results"], extra: Omit<Evidence, "question" | "results"> = {}): string {
+/** `owner` restricts results read with a personal credential to the same signed-in user. */
+export function storeHkexExplanation(question: string, results: Evidence["results"], extra: Omit<Evidence, "question" | "results"> = {}, owner?: string): string {
   const now = Date.now();
   for (const [key, entry] of entries) if (entry.expires <= now) entries.delete(key);
   while (entries.size >= 32) entries.delete(entries.keys().next().value!);
   const id = randomUUID();
-  entries.set(id, { expires: now + TTL, evidence: structuredClone({ question, results, ...extra }) });
+  entries.set(id, { expires: now + TTL, owner, evidence: structuredClone({ question, results, ...extra }) });
   return id;
 }
 
@@ -40,11 +41,12 @@ export function explanationInstructions(evidence: Pick<Evidence, "workspace" | "
   ].join(" ");
 }
 
-export function createHkexExplanationRunner(id: unknown): SavedModelRunner {
+export function createHkexExplanationRunner(id: unknown, owner?: string): SavedModelRunner {
   if (typeof id !== "string" || !/^[0-9a-f-]{36}$/.test(id)) throw new ConnectionError("Invalid research explanation reference.");
   const entry = entries.get(id);
-  if (!entry || entry.expires <= Date.now()) {
-    entries.delete(id);
+  const expired = !entry || entry.expires <= Date.now();
+  if (expired) entries.delete(id);
+  if (expired || (entry.owner !== undefined && entry.owner !== owner)) {
     throw new ConnectionError("These research results expired or are unavailable on this server. Run the question again before requesting an explanation.", 410);
   }
   return async function* ({ model, settings, abortSignal, onError }) {

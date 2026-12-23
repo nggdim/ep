@@ -188,6 +188,8 @@ export type InsightReport = {
 export type UseCase = {
   id: string;
   execution?: "database-agent";
+  /** Where the database agent reads data; PostgreSQL by default. Dremio uses each user's own token and table selection. */
+  dataSource?: "dremio";
   /** Database-agent data access: "all" catalogued sample datasets, or only this use case's datasetIds (default). */
   agentDatasets?: "all";
   name: string;

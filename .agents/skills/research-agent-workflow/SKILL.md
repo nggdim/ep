@@ -5,7 +5,7 @@ description: "End-to-end guide to the database research agent behind the HKEX Sh
 
 # Research agent workflow
 
-This repo has two kinds of workspaces. Five curated use cases run a deterministic engine through `/api/insight` (see `src/lib/engine`, `src/components/insight-store.tsx`) and are **not** covered here. The two `execution: "database-agent"` use cases run the AI research agent described below:
+This repo has two kinds of workspaces (plus **Dremio Research**, `dremio`, which runs the same agent on user-selected Dremio tables; see [Dremio](#dremio-research)). Five curated use cases run a deterministic engine through `/api/insight` (see `src/lib/engine`, `src/components/insight-store.tsx`) and are **not** covered here. The two `execution: "database-agent"` use cases run the AI research agent described below:
 
 | # | id | Name | Data scope |
 |---|---|---|---|
@@ -28,6 +28,17 @@ Read [references/pipeline.md](./references/pipeline.md) for the function-level m
 8. **Chart agent (after the answer).** Only after **every** section has streamed: if any SQL result `isChartable`, one more structured-output call (`chooseSqlCharts`) returns per-result chart choices or `{ charts: [] }`. `buildSqlChart` builds the chart from the **returned rows only**. Failures add no chart and never affect the answer. HKEX template results never trigger this call.
 9. **UI** (`src/components/model-chat.tsx`). Order inside a turn: thinking → tool log → insight cards → **answer text → HKEX charts → SQL charts → chart placeholder (while streaming)** → View SQL → Explain. Shimmer marks the status line, live thinking, the running tool heading and items, the chart placeholder caption and the explanation loading line.
 10. **Explanation.** Runs only when the user clicks **Explain these results**: one streaming call over the server-held evidence, with no new queries.
+
+## Dremio Research
+
+`uc.dataSource === "dremio"` changes the data source, not the agent. `createResearchRunner` is shared: `createHkexRunner` passes HKEX templates, `createSqlResearchRunner` passes a `ResearchSource` and SQL-only plans (`sqlResearchPlan`). Changes to planning, repair, charts, insights or explanations apply to all three workspaces.
+
+- `dremio.ts`: REST client (submit, poll, results, cancel). `dremio-source.ts`: selection → prompt and `ResearchSource`. `dremio-sql.ts`: Dremio policy over the shared parser in `agent-sql.ts`.
+- `dremio-session.ts`: the user's token lives only in a six-hour encrypted cookie. Never log it, return it, store it or put it in a prompt.
+- Key every cache and stored result by `session.owner`. Never add a shared Dremio credential.
+- The model sees short names, never real paths. Keep the function allow-list strict: Dremio functions can read files and call AI models.
+- UI: `dremio-workspace.tsx` (state), `dremio-explorer.tsx`, `dremio-table-detail.tsx`, `dremio-links.tsx`. The chat itself is still `ModelChat`.
+- Tests: `dremio.test.ts` runs the real routes against `scripts/mock-dremio-server.ts` and the mock model.
 
 ## Invariants (do not break)
 
@@ -80,4 +91,4 @@ These tests use a local mock provider and a mocked `pg` client, so no real model
 
 ## Documentation
 
-`TECHNICAL_SPEC.md` is the source of truth for agent behaviour; `README.md` is the short product overview (update its *Research workspaces* section only when a user-visible capability changes). Sections of `TECHNICAL_SPEC.md` to keep in sync: *HKEX database research agent*, *Table catalog and agent SQL*, *Factual insight cards*, *Charts for SQL results*, *Inline charts in the live HKEX use case*, and the limits paragraph (output-token limits table and deadlines). Update them in the same change as the code.
+`TECHNICAL_SPEC.md` is the source of truth for agent behaviour; `README.md` is the short product overview (update its *Research workspaces* section only when a user-visible capability changes). Sections of `TECHNICAL_SPEC.md` to keep in sync: *HKEX database research agent*, *Table catalog and agent SQL*, *Factual insight cards*, *Charts for SQL results*, *Inline charts in the live HKEX use case*, *Dremio Research*, and the limits paragraph (output-token limits table and deadlines). Update them in the same change as the code.

@@ -11,6 +11,7 @@ does, see the [README](./README.md); for how to contribute, see
 - [Workspace behaviour](#workspace-behaviour)
 - [Connection configuration](#connection-configuration)
 - [HKEX database research agent](#hkex-database-research-agent)
+- [Dremio Research](#dremio-research)
 - [Data pipelines](#data-pipelines)
 - [Docker deployment and publishing](#docker-deployment-and-publishing)
 
@@ -23,6 +24,7 @@ There are two execution paths, selected per use case:
 | Path | Use cases | How it answers |
 | --- | --- | --- |
 | Deterministic engine | Macro Economist, Climate Analyst, EV Market Strategist, Equity Research: Big Tech, Open Exploration | `parse.ts` interprets the question and `analyze.ts` builds the report from bundled datasets with real statistics. No LLM or database calls. |
+| Dremio research (`dataSource: "dremio"`) | Dremio Research | The same agent, limited to SQL plans, reads the tables a user selected through Dremio's REST API with that user's own token. See [Dremio Research](#dremio-research). |
 | Database research agent (`execution: "database-agent"`) | HKEX Short-Selling Research (default), HK Equities Analyst | An AI SDK planner produces a validated plan; the server runs bounded read-only PostgreSQL queries and builds the answer, insight cards and charts from the returned rows. See [HKEX database research agent](#hkex-database-research-agent). |
 
 Neither path silently routes to the other: `/api/insight` rejects agent use
@@ -36,6 +38,9 @@ cases and `/api/hkex/chat` rejects the others.
 | `POST /api/hkex/chat` | Public, rate-limited | Database research agent |
 | `GET/PUT /api/config` | Admin token | Read and save connections |
 | `POST /api/config/test`, `/models`, `/chat`, `/request`, `/raw` | Admin token | Connection test, model catalog, playground chat, request builder, raw console |
+| `GET/POST/DELETE /api/dremio/session` | Public; same origin for changes | Dremio connection status, connect with a token, disconnect |
+| `POST /api/dremio/catalog`, `/search`, `/table` | Dremio session, rate-limited | Browse folders, search tables, read columns or preview rows |
+| `POST /api/config/dremio/table` | Admin token | Load a table's columns for the Configuration editor |
 | `POST /api/config/database/initialize` | Admin token | Create and seed missing tables |
 
 Admin endpoints require `Authorization: Bearer <CONFIG_ADMIN_TOKEN>`.
@@ -61,6 +66,7 @@ npm run lint
 npm run typecheck
 npm run build
 npm run mock:llm   # mock OpenAI-compatible provider with failure scenarios
+npm run mock:dremio   # mock Dremio server with sample tables (Node.js 22.13+)
 ```
 
 Optional real-PostgreSQL integration tests are described under
@@ -113,6 +119,33 @@ findings, underlying data, sources and material data limitations remain
 available. Configuration keeps its administrator diagnostics.
 
 ## Connection configuration
+
+### Troubleshoot a deployment
+
+Everything below runs from **Configuration** (`/config`), so no server access is needed.
+
+1. **Check deployment** reports the address and HTTPS, environment variables, whether
+   the settings folder is writable and will survive a container replacement, and the runtime.
+2. **Test connection** under each connection. Dremio checks one step at a time: address,
+   certificate, token, folders, query, search and each suggested table. Without a test
+   token it checks the address and certificate only. For the model, use the
+   [raw console](#strict-providers-compatibility-settings-raw-console-and-mock-provider).
+3. **Copy report** gives a plain-text version for a ticket. It contains addresses and
+   settings, but no passwords, keys or tokens.
+
+| Message | Cause and fix |
+| --- | --- |
+| Invalid administrator token | The value differs from `CONFIG_ADMIN_TOKEN` in the running deployment. Restart after changing it. |
+| Cross-origin requests are not allowed | The reverse proxy replaced the `Host` header. Configure it to pass on the original. |
+| Could not save its settings file (`EACCES`) | The mounted folder is not owned by the app's user (uid 1000 in the image). Change its owner, or set `fsGroup` on Kubernetes. |
+| Could not save its settings file (`EROFS`) | The file system is read-only. Mount a writable volume at `/app/.local`, or use environment variables. |
+| Saved model settings could not be loaded | PostgreSQL or a deployment variable is wrong. The page still opens so it can be fixed, and saving model settings stays off so defaults cannot replace your saved values. |
+| Could not reach Dremio (`ENOTFOUND`, `ECONNREFUSED`, `TIMEOUT`) | DNS, port or firewall, as seen from the app's server. `localhost` means the app's own container. |
+| Could not reach Dremio (`...CERT...`) | Paste your organisation's CA certificate under Dremio. |
+| Dremio could not run this query (Dremio job ...) | Open that job on Dremio's Jobs page for the full error. |
+
+Codes in messages also appear in the server logs. Users see the safe message and code;
+only administrators see addresses, paths and Dremio's own error text.
 
 ### Connection precedence
 
@@ -951,6 +984,99 @@ connection; database-backed API settings do not remove that requirement.
 `Authorization: Bearer <CONFIG_ADMIN_TOKEN>`.
 `POST /api/hkex/chat` is public and uses the shared research limits described above.
 
+## Dremio Research
+
+`/?uc=dremio` answers questions about Dremio tables that each user selects. It
+targets self-hosted Dremio Software through REST API v3. Personal access tokens
+(PATs) require Dremio Enterprise and can be turned off by a Dremio administrator.
+
+### Configure Dremio
+
+In **Configuration → Dremio**, save the server URL and, optionally:
+
+- **Verify Dremio's certificate** (on by default). Turning it off exposes users'
+  tokens to anyone who can impersonate the server.
+- **Private CA certificate** (PEM). Leave blank for publicly trusted certificates.
+- **Suggested tables** with a title, description, column meanings and units,
+  notes for the model and example questions. They are shown first and improve
+  answers; they do not restrict which tables users can choose.
+- **Connect through the server's proxy** (off by default) uses `HTTP_PROXY`, `HTTPS_PROXY`
+  and `NO_PROXY`.
+
+HTTPS is required except for a loopback address. **Test connection** and **Load
+columns** use a token typed by the administrator, which is never saved. Settings
+are stored in the private bootstrap file and contain no Dremio credentials.
+`DREMIO_BASE_URL`, `DREMIO_VERIFY_SSL`, `DREMIO_CA_CERTIFICATE`, `DREMIO_TRUST_ENV` and
+`DREMIO_TABLES` (a JSON array in the saved format) form an environment group
+that replaces the saved settings completely.
+
+Dremio's own permissions decide what each user can read. **Give these users
+read-only roles.** The REST API has no read-only transaction, so the SQL checks
+below are the application's only protection against writes.
+
+### Connection lifetime
+
+`POST /api/dremio/session` checks the token against Dremio, then returns it only
+as an encrypted cookie: AES-256-GCM, a key derived from `CONFIG_ADMIN_TOKEN`
+with HKDF, `HttpOnly`, `SameSite=Strict`, `Path=/api` and `Secure` (except on
+loopback hosts). The cookie holds the token, the Dremio URL and an expiry six
+hours after connecting. Use does not extend it, and the server checks it on
+every request. The token is not written to disk, logged or sent to the model.
+
+Changing `CONFIG_ADMIN_TOKEN` or the Dremio URL disconnects everyone. Ending a
+connection does not revoke the PAT; delete it in Dremio to do that. The site
+must be served over HTTPS, otherwise browsers discard the cookie.
+
+At expiry the page clears the folder list, recent tables and stored selection,
+but keeps the conversation so the same token can continue it. Connecting with a
+different token, or choosing **Disconnect**, removes the conversation too.
+
+### Choosing tables
+
+Folders load when opened, 200 items at a time where Dremio supports paging.
+Search runs one query on `INFORMATION_SCHEMA."TABLES"` when submitted. Opening a
+table reads its columns from the catalog and runs one query for the first 50
+rows; closing it cancels that query. Previews are never sent to the model.
+Each user is limited to 240 catalog requests and 30 searches or previews per
+minute, per server process. Column metadata is cached for five minutes per token.
+
+A question uses exactly the one to five selected tables; there is no default.
+The page suggests links between tables from matching key names and types. Only
+links the user confirms are sent, and the server rejects a query that combines
+tables without a chain of confirmed links between them. It checks which tables
+are combined, not the join columns the model wrote; use **View SQL** to check them.
+
+### Queries and limits
+
+The turn uses the shared research flow ([planning](#hkex-database-research-agent),
+one optional draft check, up to three queries, one correction per query, insight
+cards, charts and explanations) without HKEX templates. The planner receives the
+selected tables' columns and configured notes, but no sample rows. Query results
+can be sent to the model for a draft check, chart choice, or **Explain**. Only the
+first 150 columns of a table are described; the tool log says when this applies.
+
+The model refers to tables by short names such as `orders_tbl`. Before a query
+runs, [dremio-sql.ts](./src/lib/server/dremio-sql.ts):
+
+1. Refuses text PostgreSQL's parser and Dremio could read differently: comments,
+   backslashes, dollar quoting, prefixed strings, backticks and `::`.
+2. Requires one `SELECT` that reads only the selected tables, using allow-listed
+   functions, types and operators. Table functions, `AI_*`, `LIST_FILES`,
+   encryption and user functions are excluded.
+3. Replaces short names with exact quoted paths and adds a row limit if missing.
+
+Results keep the exact text of large numbers. A query may take 60 seconds; it is
+cancelled in Dremio on timeout or when the user stops. Results are limited to 100
+rows and the shared evidence sizes. Saved explanation evidence can be read only
+with the token that produced it.
+
+### Try it without Dremio
+
+`npm run mock:dremio` starts a server on `http://127.0.0.1:9047` with sample tables.
+Connect with the token `mock-analyst`, or `mock-restricted` to see denied access.
+It runs SQL in SQLite, so it does not reproduce Dremio's full dialect; test against
+a real server before release.
+
 ## Data pipelines
 
 The bundled datasets and their sources are listed in the
@@ -1023,6 +1149,12 @@ environment files and saved connections are excluded from the build context;
 provide credentials only at runtime. The volume preserves saved configuration
 across container replacements. Environment-managed connections need no saved
 configuration.
+
+`docker run --env-file` passes quotation marks through literally, unlike Next.js. At
+startup the app removes one surrounding pair from its own variables and turns `\n` in
+`*_CA_CERTIFICATE` into line breaks, so the same file works both ways; the log lists the
+names it changed. `DB_PASSWORD` is left alone unless it is an empty pair, because its
+quotes may be real. After deploying, see [Troubleshoot a deployment](#troubleshoot-a-deployment).
 
 On `pybern/ep`, pushes to `main` run `.github/workflows/sync-to-org.yml`.
 The workflow replaces the files in `nggdim/ep` with the source tree, committing

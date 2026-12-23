@@ -31,4 +31,5 @@ The HKEX column examples all come from [one actual observation](../data/hkex/hke
 | Column | `source_url` | `text`: source quotation page for the record | [HKEX daily quotation, 24 Aug 2026](https://www.hkex.com.hk/eng/stat/smstat/dayquot/d260824e.htm) | ___ |
 
 This worksheet documents the table; it does not load data or grant access.
-Use it to prepare the [catalog entry](../src/lib/server/table-catalog.ts) and verify the agent’s answer against the check SQL.
+For a Dremio table, enter the finished worksheet under **Configuration → Dremio → Suggested tables**.
+For a PostgreSQL table, use it to prepare the [catalog entry](../src/lib/server/table-catalog.ts) and verify the agent’s answer against the check SQL.

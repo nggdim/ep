@@ -10,20 +10,24 @@ import { z } from "zod";
 import {
   DEFAULT_CONNECTIONS, isVercelAiGateway, type ApiEndpointSettings, type ApiSettings, type Connections, type ConnectionTestResult,
   isReasoningEffort, modelReasoningEfforts, type ModelCatalog, type ReasoningEffort,
-  type DatabaseSettings, type PublicConnections,
+  type DatabaseSettings, type DremioSettings, type DremioTable, type PublicConnections,
   MAX_CHAT_MESSAGES, MAX_CHAT_MESSAGE_CHARS, MAX_CHAT_TOTAL_CHARS, type ModelChatMessage, type ModelChatMetadata, type ModelChatToolActivity,
   HKEX_SERVER_TIMEOUT_MS, isOutputTokenLimit, MAX_OUTPUT_TOKENS, MIN_OUTPUT_TOKENS, OUTPUT_TOKEN_STEPS, outputTokenLimit, type OutputTokenLimits,
   isMaxTokensParam, isStructuredOutputMode, MAX_TOKENS_PARAMS, STRUCTURED_OUTPUT_MODES, type ProviderOverrides, type RequestHeaders,
 } from "@/lib/connections";
+import { isDremioPath } from "@/lib/dremio";
 import { CONNECTION_PROBE_PROMPT, MAX_TEST_IMAGE_BYTES, modelTestBody, TEST_IMAGE_TYPES, type ModelTestRequest } from "@/lib/model-tester";
 import {
   applyProviderOverrides, BLOCKED_HEADER_NAMES, BODY_KEY_PATTERN, extractJsonText, HEADER_NAME_PATTERN, MAX_DROP_PARAMS,
   MAX_EXTRA_BODY_CHARS, MAX_REQUEST_HEADERS, PROTECTED_BODY_KEYS, providerHeaders,
 } from "@/lib/provider-request";
 import { fetchApi } from "./api-transport";
+import { ENVIRONMENT_GROUPS } from "./environment";
+import { networkFailure } from "./network-error";
 
 export class ConnectionError extends Error {
-  constructor(message: string, public status = 400) { super(message); }
+  /** `detail` holds redacted technical facts for administrators; public responses must not include it. */
+  constructor(message: string, public status = 400, public detail?: string) { super(message); }
 }
 
 export function authorizeConfiguration(request: Request) {
@@ -34,7 +38,7 @@ export function authorizeConfiguration(request: Request) {
   const actual = request.headers.get("authorization")?.replace(/^Bearer /, "") ?? "";
   const a = Buffer.from(actual);
   const b = Buffer.from(expected);
-  if (a.length !== b.length || !timingSafeEqual(a, b)) throw new ConnectionError("Invalid administrator token.", 401);
+  if (a.length !== b.length || !timingSafeEqual(a, b)) throw new ConnectionError("Invalid administrator token. It must match CONFIG_ADMIN_TOKEN in the running deployment. If you changed that value, restart or redeploy the app.", 401);
   checkRequestOrigin(request);
 }
 
@@ -47,7 +51,9 @@ export function checkRequestOrigin(request: Request) {
     }
     // Next.js can normalize request.url to localhost even when the browser uses an IP.
     const host = request.headers.get("host") ?? new URL(request.url).host;
-    if (originHost !== host) throw new ConnectionError("Cross-origin configuration requests are not allowed.", 403);
+    if (originHost !== host) {
+      throw new ConnectionError(`Cross-origin requests are not allowed. The browser used ${originHost.slice(0, 200)}, but the app received Host ${host.slice(0, 200)}. If you opened the correct address, configure the reverse proxy to pass on the original Host header.`, 403);
+    }
   }
 }
 
@@ -231,6 +237,65 @@ export function parseDatabase(value: unknown, previous = DEFAULT_CONNECTIONS.dat
   };
 }
 
+export const MAX_CONFIGURED_DREMIO_TABLES = 50;
+
+function textList(value: unknown, label: string, maxItems: number, maxLength: number): string[] | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (!Array.isArray(value) || value.length > maxItems) throw new ConnectionError(`${label} must be a list of at most ${maxItems} entries.`);
+  const items = value.map((item) => text(item, label, maxLength).trim()).filter(Boolean);
+  return items.length ? items : undefined;
+}
+
+function parseDremioTable(value: unknown): DremioTable {
+  const input = object(value);
+  if (!isDremioPath(input.path)) throw new ConnectionError("Each Dremio table needs a full path, for example Sales.Europe.orders.");
+  const columns = input.columns === undefined || input.columns === null ? [] : input.columns;
+  if (!Array.isArray(columns) || columns.length > 200) throw new ConnectionError("Describe at most 200 columns per Dremio table.");
+  const notes = textList(input.notes, "Dremio table notes", 20, 500);
+  const questions = textList(input.questions, "Dremio example questions", 6, 300);
+  const described = columns.map((item) => {
+    const column = object(item);
+    const name = text(column.name, "Column name", 255).trim();
+    if (!name) throw new ConnectionError("Each described Dremio column needs a name.");
+    const unit = column.unit === undefined || column.unit === null ? "" : text(column.unit, "Column unit", 60).trim();
+    return { name, description: text(column.description, "Column description", 500).trim(), ...(unit ? { unit } : {}) };
+  }).filter((column) => column.description || column.unit);
+  return {
+    path: [...input.path],
+    title: text(input.title, "Dremio table title", 120).trim() || input.path.at(-1)!,
+    description: text(input.description, "Dremio table description", 2000).trim(),
+    ...(described.length ? { columns: described } : {}),
+    ...(notes ? { notes } : {}),
+    ...(questions ? { questions } : {}),
+  };
+}
+
+export function parseDremio(value: unknown): DremioSettings {
+  const input = object(value);
+  const baseUrl = text(input.baseUrl, "Dremio URL").trim().replace(/\/+$/, "").replace(/\/api\/v3$/i, "");
+  let url: URL;
+  try { url = new URL(baseUrl); } catch { throw new ConnectionError("Enter a valid Dremio URL, for example https://dremio.example.com."); }
+  if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
+    throw new ConnectionError("The Dremio URL must use HTTPS, without credentials, a query string or a fragment.");
+  }
+  const host = url.hostname.replace(/^\[|\]$/g, "");
+  if (url.protocol !== "https:" && host !== "localhost" && host !== "::1" && !/^127\./.test(host)) {
+    throw new ConnectionError("Use HTTPS for Dremio, because users' access tokens are sent to it. HTTP is allowed only for a local loopback address.");
+  }
+  if (input.verifySsl !== undefined && typeof input.verifySsl !== "boolean") throw new ConnectionError("Certificate verification must be enabled or disabled.");
+  if (input.trustEnv !== undefined && typeof input.trustEnv !== "boolean") throw new ConnectionError("Environment proxy use must be enabled or disabled.");
+  const verifySsl = input.verifySsl !== false;
+  const caCertificate = input.caCertificate === undefined ? "" : text(input.caCertificate, "Dremio CA certificate", 32768).trim();
+  if (caCertificate && (url.protocol !== "https:" || !verifySsl || !caCertificate.includes("-----BEGIN CERTIFICATE-----"))) {
+    throw new ConnectionError("A Dremio CA certificate requires HTTPS with certificate verification enabled and must be PEM encoded.");
+  }
+  const tables = input.tables === undefined || input.tables === null ? [] : input.tables;
+  if (!Array.isArray(tables) || tables.length > MAX_CONFIGURED_DREMIO_TABLES) throw new ConnectionError(`Describe at most ${MAX_CONFIGURED_DREMIO_TABLES} Dremio tables.`);
+  const parsed = tables.map(parseDremioTable);
+  if (new Set(parsed.map((table) => JSON.stringify(table.path))).size !== parsed.length) throw new ConnectionError("Each Dremio table can be described only once.");
+  return { baseUrl, verifySsl, caCertificate, ...(input.trustEnv ? { trustEnv: true } : {}), tables: parsed };
+}
+
 export function publicConnections(settings: Connections): PublicConnections {
   const { apiKey, requestHeaders, ...api } = settings.api;
   const { password, ...database } = settings.database;
@@ -276,7 +341,7 @@ function apiResponseError(status: number, settings: Pick<ApiSettings, "baseUrl">
   return new ConnectionError(`API returned HTTP ${status}. Check the saved URL, ${apiKeyHint(settings)}, model and provider access.`, 502);
 }
 
-function configPath() {
+export function configPath() {
   return process.env.CONNECTION_CONFIG_PATH || path.join(process.cwd(), ".local", "connections.json");
 }
 
@@ -284,9 +349,29 @@ async function loadConnectionDocument(): Promise<Record<string, unknown>> {
   let data: string;
   try { data = await readFile(/* turbopackIgnore: true */ configPath(), "utf8"); } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
-    throw error;
+    throw settingsFileError("read", error);
   }
-  return object(JSON.parse(data));
+  let document: unknown;
+  try { document = JSON.parse(data); } catch {
+    throw new ConnectionError("The server's settings file is not valid JSON. Restore it from a backup, or delete it and save your connections again.", 500);
+  }
+  return object(document);
+}
+
+/** Names the cause and the remedy without revealing server paths, because public routes also read this file. */
+function settingsFileError(action: "read" | "save", error: unknown): unknown {
+  const code = error && typeof error === "object" && "code" in error ? String(error.code) : "";
+  const remedies: Record<string, string> = {
+    EACCES: "The app's user does not have permission. Give it ownership of the mounted settings folder.",
+    EPERM: "The app's user does not have permission. Give it ownership of the mounted settings folder.",
+    EROFS: "The file system is read-only. Mount a writable volume for settings, or supply them as environment variables.",
+    ENOSPC: "The disk is full.",
+    ENOTDIR: "CONNECTION_CONFIG_PATH points inside a file instead of a folder.",
+    EISDIR: "CONNECTION_CONFIG_PATH points to a folder. It must include a file name.",
+  };
+  if (!remedies[code]) return error;
+  console.error("Settings file access failed", { action, code });
+  return new ConnectionError(`The server could not ${action} its settings file (${code}). ${remedies[code]} Run the deployment check in Configuration for details.`, 500);
 }
 
 export const CONFIGURATION_TABLE = {
@@ -303,6 +388,7 @@ export async function loadBootstrapConnections(): Promise<Partial<Connections>> 
   return {
     ...(saved.api === undefined ? {} : { api: parseApi(saved.api) }),
     ...(saved.database === undefined ? {} : { database: parseDatabase(saved.database) }),
+    ...(saved.dremio === undefined ? {} : { dremio: parseDremio(saved.dremio) }),
   };
 }
 
@@ -320,10 +406,7 @@ function environmentJson(key: string): unknown {
 }
 
 function environmentApi(): ApiSettings | undefined {
-  const keys = ["LLM_BASE_URL", "LLM_MODEL", "LLM_API_KEY", "LLM_REASONING_EFFORT",
-    "LLM_PLANNING_OUTPUT_TOKENS", "LLM_CHART_OUTPUT_TOKENS", "LLM_EXPLANATION_OUTPUT_TOKENS",
-    "LLM_VERIFY_SSL", "LLM_CA_CERTIFICATE", "LLM_TRUST_ENV", "LLM_USE_MODEL_CATALOG",
-    "LLM_STRUCTURED_OUTPUT", "LLM_STREAMING", "LLM_MAX_TOKENS_PARAM", "LLM_DROP_PARAMS", "LLM_EXTRA_BODY", "LLM_REQUEST_HEADERS"];
+  const keys = ENVIRONMENT_GROUPS.LLM;
   if (!keys.some((key) => process.env[key]?.trim())) return undefined;
   if (!process.env.LLM_BASE_URL?.trim() || !process.env.LLM_MODEL?.trim()) {
     throw new ConnectionError("Environment configuration requires both LLM_BASE_URL and LLM_MODEL.", 503);
@@ -351,7 +434,7 @@ function environmentApi(): ApiSettings | undefined {
 }
 
 function environmentDatabase(): DatabaseSettings | undefined {
-  const keys = ["DB_HOST", "DB_PORT", "DB_DATABASE", "DB_USERNAME", "DB_PASSWORD", "DB_SSL", "DB_CA_CERTIFICATE"];
+  const keys = ENVIRONMENT_GROUPS.DB;
   if (!keys.some((key) => process.env[key]?.trim())) return undefined;
   if (!process.env.DB_HOST?.trim() || !process.env.DB_DATABASE?.trim() || !process.env.DB_USERNAME?.trim()) {
     throw new ConnectionError("Environment configuration requires DB_HOST, DB_DATABASE and DB_USERNAME.", 503);
@@ -378,14 +461,41 @@ export async function configuredDatabase(): Promise<DatabaseSettings | undefined
   return saved.database === undefined ? undefined : parseDatabase(saved.database);
 }
 
+function environmentDremio(): DremioSettings | undefined {
+  const keys = ENVIRONMENT_GROUPS.DREMIO;
+  if (!keys.some((key) => process.env[key]?.trim())) return undefined;
+  if (!process.env.DREMIO_BASE_URL?.trim()) throw new ConnectionError("Environment configuration requires DREMIO_BASE_URL.", 503);
+  return parseDremio({
+    baseUrl: process.env.DREMIO_BASE_URL,
+    verifySsl: environmentBoolean("DREMIO_VERIFY_SSL"),
+    trustEnv: environmentBoolean("DREMIO_TRUST_ENV"),
+    caCertificate: process.env.DREMIO_CA_CERTIFICATE ?? "",
+    tables: environmentJson("DREMIO_TABLES"),
+  });
+}
+
+/** Dremio settings hold no credentials and are read without contacting PostgreSQL. */
+export async function configuredDremio(): Promise<DremioSettings | undefined> {
+  const dremio = environmentDremio();
+  if (dremio) return dremio;
+  const saved = await loadConnectionDocument();
+  return saved.dremio === undefined ? undefined : parseDremio(saved.dremio);
+}
+
+export async function loadSavedDremio(): Promise<DremioSettings> {
+  const dremio = await configuredDremio();
+  if (!dremio) throw new ConnectionError("Dremio is not set up yet. Ask an administrator to add it in Configuration.", 409);
+  return dremio;
+}
+
 async function writeConnectionDocument(document: Record<string, unknown>) {
   const file = configPath();
-  await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
   const temporary = `${file}.${randomUUID()}.tmp`;
   try {
+    await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
     await writeFile(temporary, JSON.stringify(document, null, 2), { mode: 0o600, flag: "wx" });
     await rename(temporary, file);
-  } finally { await rm(temporary, { force: true }); }
+  } catch (error) { throw settingsFileError("save", error); } finally { await rm(temporary, { force: true }).catch(() => undefined); }
 }
 
 export async function removeLegacyApi() {
@@ -394,6 +504,37 @@ export async function removeLegacyApi() {
     delete saved.api;
     await writeConnectionDocument(saved);
   }
+}
+
+const DATABASE_HINTS: Record<string, string> = {
+  "28P01": "Authentication failed. Check the username and password.",
+  "28000": "Authentication rejected. Check credentials and server access rules.",
+  "3D000": "Database does not exist. Check the database name.",
+  ECONNREFUSED: "Connection refused. Check the host/IP, port and database listener.",
+  ENOTFOUND: "Database hostname could not be resolved from the app's server.",
+  EAI_AGAIN: "DNS lookup failed. Check DNS and network access from the app's server.",
+  EHOSTUNREACH: "No route to the database. Check network access from the app's server.",
+  ECONNRESET: "The database connection was reset. Check firewalls, and that TLS matches the server.",
+  "42501": "The database user lacks permissions. Grant SELECT, INSERT and UPDATE on the settings table.",
+  "53300": "The database has too many connections.",
+  "57P03": "The database is starting up. Try again shortly.",
+  UNABLE_TO_VERIFY_LEAF_SIGNATURE: "Database TLS certificate is not trusted. Supply the correct CA certificate.",
+  UNABLE_TO_GET_ISSUER_CERT_LOCALLY: "Database TLS certificate is not trusted. Supply the correct CA certificate.",
+  ETIMEDOUT: "Database connection timed out. Check firewall and network access.",
+  CERT_HAS_EXPIRED: "Database TLS certificate has expired.",
+  DEPTH_ZERO_SELF_SIGNED_CERT: "Database TLS certificate is not trusted. Supply the correct CA certificate.",
+  SELF_SIGNED_CERT_IN_CHAIN: "Database TLS certificate chain is not trusted. Supply the correct CA certificate.",
+  ERR_TLS_CERT_ALTNAME_INVALID: "Database hostname does not match the TLS certificate. Use the provider hostname.",
+};
+
+/** The cause of a PostgreSQL failure, with its code so it can be matched to server logs. */
+function databaseFailure(error: unknown): { code: string; hint?: string } {
+  const code = error && typeof error === "object" && "code" in error && /^[A-Z0-9_]{1,60}$/.test(String(error.code)) ? String(error.code) : "unknown";
+  if (code === "unknown" && error instanceof Error) {
+    if (error.message === "The server does not support SSL connections") return { code: "NO_TLS", hint: "The database does not offer TLS on this port. Turn TLS off only on a trusted network, or enable it on the database." };
+    if (/^(timeout expired|Connection terminated due to connection timeout|Query read timeout)$/.test(error.message)) return { code: "TIMEOUT", hint: DATABASE_HINTS.ETIMEDOUT };
+  }
+  return { code, hint: Object.hasOwn(DATABASE_HINTS, code) ? DATABASE_HINTS[code] : undefined };
 }
 
 async function withConfigurationDatabase<T>(settings: DatabaseSettings, operation: (client: Client) => Promise<T>): Promise<T> {
@@ -407,9 +548,9 @@ async function withConfigurationDatabase<T>(settings: DatabaseSettings, operatio
     return result;
   } catch (error) {
     if (error instanceof ConnectionError) throw error;
-    const code = error && typeof error === "object" && "code" in error ? String(error.code) : "unknown";
+    const { code, hint } = databaseFailure(error);
     console.error("PostgreSQL configuration storage failed", { code });
-    throw new ConnectionError("Could not read or write PostgreSQL configuration. Check the saved database connection, TLS, settings table and SELECT/INSERT/UPDATE permissions. No file fallback was used.", 502);
+    throw new ConnectionError(`Could not read or write PostgreSQL configuration (${code}). ${hint ?? "Check the saved database connection, TLS, settings table and SELECT/INSERT/UPDATE permissions."} No file fallback was used.`, 502);
   } finally {
     try { await client.end(); } catch { console.error("PostgreSQL configuration connection cleanup failed."); }
   }
@@ -480,6 +621,18 @@ export function updateConnectionStorage<T>(update: () => Promise<T>): Promise<T>
   return operation;
 }
 
+/** Saved in the bootstrap file, so it works without PostgreSQL. */
+export function saveDremio(value: unknown): Promise<DremioSettings> {
+  return updateConnectionStorage(async () => {
+    if (environmentDremio()) {
+      throw new ConnectionError("Dremio is managed by environment variables. Edit .env.local or your deployment environment and restart/redeploy; saved settings would not override it.", 409);
+    }
+    const dremio = parseDremio(value);
+    await writeConnectionDocument({ ...await loadConnectionDocument(), dremio });
+    return dremio;
+  });
+}
+
 export function saveConnection(kind: "api" | "database", value: unknown): Promise<PublicConnections> {
   modelCatalogs.clear();
   return updateConnectionStorage(async () => {
@@ -491,8 +644,8 @@ export function saveConnection(kind: "api" | "database", value: unknown): Promis
       const database = parseDatabase(value, saved.database ?? DEFAULT_CONNECTIONS.database);
       // Updating the bootstrap must work even when the old database is unreachable.
       await writeConnectionDocument({ ...saved, database });
-      try { return publicConnections(await loadConnections()); } catch {
-        throw new ConnectionError("The database connection was saved in the bootstrap file, but its API configuration could not be loaded. Check the new database connection, TLS and configuration permissions.", 502);
+      try { return publicConnections(await loadConnections()); } catch (error) {
+        throw new ConnectionError(`The database connection was saved in the bootstrap file, but its API configuration could not be loaded. ${error instanceof ConnectionError ? error.message : "Check the new database connection, TLS and configuration permissions."}`, 502);
       }
     }
     const persistApi = async (client: Client) => {
@@ -545,7 +698,7 @@ export function apiSecrets(settings: Pick<ApiEndpointSettings, "apiKey" | "reque
   return [...(settings.apiKey ? [settings.apiKey] : []), ...headerValues];
 }
 
-async function readLimited(response: Response, maxBytes = 65536) {
+export async function readLimited(response: Response, maxBytes = 65536) {
   if (!response.body) throw new ConnectionError("API returned an empty response.", 502);
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
@@ -638,7 +791,8 @@ export async function listApiModelCatalog(settings: ApiEndpointSettings, signal?
     if (error instanceof Error && ["TimeoutError", "AbortError"].includes(error.name)) {
       throw new ConnectionError("Model catalog request timed out after 15 seconds.", 504);
     }
-    throw new ConnectionError("Could not load the model catalog. Check the URL, TLS and network access. You can enter a model ID manually.", 502);
+    const { code, hint } = networkFailure(error);
+    throw new ConnectionError(`Could not load the model catalog (${code}). ${hint} You can enter a model ID manually.`, 502);
   }
 }
 
@@ -730,7 +884,8 @@ async function completeApi(
     if (error instanceof ConnectionError) throw error;
     if (signal?.aborted) throw new ConnectionError("Model request was cancelled.", 499);
     if (error instanceof Error && ["TimeoutError", "AbortError"].includes(error.name)) throw new ConnectionError(`API request timed out after ${timeoutMs / 1000} seconds.`, 504);
-    throw new ConnectionError("Could not reach the API. Check DNS, the URL, TLS certificate and network access. Redirects are not followed.", 502);
+    const { code, hint } = networkFailure(error);
+    throw new ConnectionError(`Could not reach the API (${code}). ${hint}`, 502);
   }
 }
 
@@ -1033,20 +1188,8 @@ export async function testDatabase(settings: DatabaseSettings): Promise<Connecti
     };
   } catch (error) {
     if (error instanceof ConnectionError) throw error;
-    const code = (error as { code?: string }).code;
-    const hints: Record<string, string> = {
-      "28P01": "Authentication failed. Check the username and password.",
-      "28000": "Authentication rejected. Check credentials and server access rules.",
-      "3D000": "Database does not exist. Check the database name.",
-      ECONNREFUSED: "Connection refused. Check the host/IP, port and database listener.",
-      ENOTFOUND: "Database hostname could not be resolved.",
-      ETIMEDOUT: "Database connection timed out. Check firewall and network access.",
-      CERT_HAS_EXPIRED: "Database TLS certificate has expired.",
-      DEPTH_ZERO_SELF_SIGNED_CERT: "Database TLS certificate is not trusted. Supply the correct CA certificate.",
-      SELF_SIGNED_CERT_IN_CHAIN: "Database TLS certificate chain is not trusted. Supply the correct CA certificate.",
-      ERR_TLS_CERT_ALTNAME_INVALID: "Database hostname does not match the TLS certificate. Use the provider hostname.",
-    };
-    throw new ConnectionError(hints[code ?? ""] ?? "PostgreSQL test failed. Check credentials, TLS settings, database permissions and network access.", 502);
+    const { code, hint } = databaseFailure(error);
+    throw new ConnectionError(`${hint ?? "PostgreSQL test failed. Check credentials, TLS settings, database permissions and network access."} (${code})`, 502);
   } finally { await client.end(); }
 }
 

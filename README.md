@@ -2,7 +2,7 @@
 
 Ask a question in plain English and get back a visual answer: a headline, KPI cards with sparklines, charts, key findings, the underlying data and sources.
 
-Five curated analysis use cases use a deterministic engine and real statistics, without LLM calls. **HKEX Short-Selling Research** and **HK Equities Analyst** use the database research agent (AI SDK) with your saved model and PostgreSQL connections.
+Five curated analysis use cases use a deterministic engine and real statistics, without LLM calls. **HKEX Short-Selling Research** and **HK Equities Analyst** use the database research agent (AI SDK) with your saved model and PostgreSQL connections. **Dremio Research** uses the same agent on Dremio tables each person chooses with their own access token.
 
 ## Contributing
 
@@ -10,9 +10,10 @@ Contributions are welcome — see [CONTRIBUTING.md](./CONTRIBUTING.md). In short
 
 ## Features
 
-- **Seven use cases** with a persona, a scenario and curated questions:
+- **Eight use cases** with a persona, a scenario and curated questions:
   - HKEX Short-Selling Research (the default; public, read-only research agent)
   - HK Equities Analyst (research agent scoped to the HK datasets and HKEX short selling)
+  - Dremio Research (ask about tables you choose from your own Dremio)
   - Macro Economist
   - Climate Analyst
   - EV Market Strategist
@@ -51,7 +52,13 @@ Contributions are welcome — see [CONTRIBUTING.md](./CONTRIBUTING.md). In short
 - **Transparent by default:** thinking and tool activity can be expanded, and failures are explained in plain language with optional error details.
 - **Read-only:** the agent never seeds, migrates or modifies your database.
 
-These two workspaces send each question to your configured AI provider, which can incur charges. The curated use cases make no model calls.
+**Dremio Research** brings the same answers to your own Dremio tables:
+
+- **Connect** with your personal Dremio access token. The device stays connected for six hours, then asks again.
+- **Choose tables** by searching, browsing folders or picking a suggestion, and preview their columns and first rows. You see only what your Dremio account can see.
+- **Ask** about one to five tables. When you pick several, you confirm how they are linked, so figures are not combined by guesswork.
+
+Research workspaces send each question to your configured AI provider, which can incur charges. The curated use cases make no model calls.
 
 ## Data sources
 
@@ -74,10 +81,11 @@ npm install
 npm run dev        # http://localhost:3000
 ```
 
-The curated use cases need no setup. For the two research workspaces, set `CONFIG_ADMIN_TOKEN`, open **Configuration** (`/config`), save an OpenAI-compatible model and a PostgreSQL connection, then choose **Initialize database**. Connections can also be supplied through `.env.local` (copy `.env.example`). See [Connection configuration](./TECHNICAL_SPEC.md#connection-configuration) for details.
+The curated use cases need no setup. For the two HKEX and HK research workspaces, set `CONFIG_ADMIN_TOKEN`, open **Configuration** (`/config`), save an OpenAI-compatible model and a PostgreSQL connection, then choose **Initialize database**. Connections can also be supplied through `.env.local` (copy `.env.example`). For Dremio Research, save the model and your Dremio address on the same page. See [Connection configuration](./TECHNICAL_SPEC.md#connection-configuration) for details.
 
 ## Documentation
 
 - [TECHNICAL_SPEC.md](./TECHNICAL_SPEC.md) — architecture, configuration, the research agent, data pipelines and deployment
+- [Troubleshoot a deployment](./TECHNICAL_SPEC.md#troubleshoot-a-deployment) — checks to run from the Configuration page
 - [CONTRIBUTING.md](./CONTRIBUTING.md) — setup, checks and guidelines for pull requests
 - [Table onboarding worksheet](./docs/data-onboarding-template.md) — document a new SQL table for the research agent

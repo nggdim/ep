@@ -511,9 +511,12 @@ describe("PostgreSQL API configuration storage", () => {
     await expect(loadConnections()).rejects.toThrow("No file fallback was used");
     await expect(loadSavedApi()).rejects.toThrow("No file fallback was used");
     await expect(saveConnection("api", api)).rejects.toThrow("No file fallback was used");
+    // The page still opens, so the connection can be fixed there, and says that these are not the saved model settings.
     const response = await GET(configRequest());
-    expect(response.status).toBe(502);
-    expect(await response.text()).not.toContain(database.password);
+    expect(response.status).toBe(200);
+    const text = await response.text();
+    expect(text).not.toContain(database.password);
+    expect(JSON.parse(text)).toMatchObject({ loadError: expect.stringContaining("No file fallback was used"), database: { host: database.host }, api: { model: DEFAULT_CONNECTIONS.api.model } });
     expect(JSON.parse(await readFile(process.env.CONNECTION_CONFIG_PATH!, "utf8")).api.model).toBe("stale-file-model");
   });
 

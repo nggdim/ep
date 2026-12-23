@@ -10,7 +10,8 @@
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
     "prefetch": "node scripts/prefetch-hk.mjs",
-    "mock:llm": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/mock-llm-server.ts"
+    "mock:llm": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/mock-llm-server.ts",
+    "mock:dremio": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --disable-warning=ExperimentalWarning scripts/mock-dremio-server.ts"
   },
   "dependencies": {
     "@ai-sdk/openai-compatible": "^3.0.77",

@@ -69,10 +69,27 @@ export type DatabaseSettings = {
   caCertificate: string;
   password?: string;
 };
-export type Connections = { api: ApiSettings; database: DatabaseSettings };
+export type DremioColumnNote = { name: string; description: string; unit?: string };
+/** Optional documentation for a Dremio table; users can select any table their own token can read. */
+export type DremioTable = {
+  path: string[]; title: string; description: string; columns?: DremioColumnNote[]; notes?: string[]; questions?: string[];
+};
+/** Users supply their own personal access token, so no Dremio credential is ever part of these settings. */
+export type DremioSettings = {
+  baseUrl: string; verifySsl: boolean; caCertificate: string; tables: DremioTable[];
+  /** Uses HTTP_PROXY, HTTPS_PROXY and NO_PROXY from the server environment. */
+  trustEnv?: boolean;
+};
+/** `dremio` is present only when read from the bootstrap file; use configuredDremio for the effective settings. */
+export type Connections = { api: ApiSettings; database: DatabaseSettings; dremio?: DremioSettings };
 export type PublicConnections = {
   api: Omit<ApiSettings, "apiKey" | "requestHeaders"> & { hasApiKey: boolean; headerNames?: string[]; environmentApiKeyAvailable?: boolean };
   database: Omit<DatabaseSettings, "password"> & { hasPassword: boolean };
+  dremio?: DremioSettings;
+  /** Set when model settings could not be loaded; `api` then holds defaults rather than saved values. */
+  loadError?: string;
+  /** Set when saved Dremio settings exist but could not be read. */
+  dremioError?: string;
 };
 export type ConnectionTestResult = { ok: true; message: string; feedback: string; durationMs: number };
 export type ModelChatMessage = { role: "user" | "assistant"; content: string };

@@ -10,7 +10,7 @@ export default function ConfigPage() {
         <div className="meta text-slate-500">Workspace / Configuration</div>
         <h1 className="mt-1 text-3xl font-semibold tracking-tight text-white">Connections</h1>
         <p className="mt-2 max-w-2xl text-sm leading-relaxed text-slate-400">
-          Configure your model endpoint and PostgreSQL database. Test actual responses before saving.
+          Configure your model endpoint, PostgreSQL database and Dremio server. Test actual responses before saving.
           These settings do not replace the workspace&apos;s deterministic analysis engine.
         </p>
       </header>
